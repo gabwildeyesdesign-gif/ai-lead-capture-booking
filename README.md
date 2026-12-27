@@ -1,168 +1,197 @@
-# Reformas Integrales Amedida: hiperautomatización de una empresa de reformas
+# AI Lead Capture & Booking System
 
-Sistema de hiperautomatización para una empresa de reformas **ficticia**, desarrollado como Trabajo Fin de Máster del
-Máster en Agentes de IA e Hiperautomatización de Procesos (EBIS). Combina agentes conversacionales con lógica de
-negocio determinista: **los agentes conversan y el código decide** (guardar los datos, calcular el precio, enviar un
-caso a revisión humana, ofrecer horas libres y confirmar una visita).
+An AI chatbot that turns a website visit into a requested technical visit, without letting the AI set prices or save unconfirmed customer data.
 
-> **Todos los datos de ejemplo son ficticios**: nombres, emails ficticios (`TU_EMAIL`, `example.com` y ejemplos de formato en las pruebas del backend), teléfonos y casos de
-> prueba. Los flujos de `n8n/` están saneados: no llevan dominios, chats de Telegram, emails reales, identificadores
-> de webhook ni ids de credenciales.
+> **Demo build for a fictional renovation company.** All customer names, emails and phone numbers in this repo are fictional.
+> The chatbot, the prompts and the detailed docs are in Spanish because the system was built for the Spanish market.
 
-## Para el tutor: dónde está cada entregable
+<!-- TODO: demo video link -->
 
-| Entregable del TFM | Dónde |
+Spanish version: [README.es.md](README.es.md)
+
+## Overview
+
+A customer describes a renovation in a web chat and confirms a summary of the details. The system then replies with a price range or passes the case to a person. If there is a price range, a second agent answers questions and offers real free slots for a technical visit. Staff confirm every visit by phone.
+
+The project combines n8n workflows, two AI agents and a Python backend that holds the business logic.
+
+## How it works
+
+1. **Capture, confirmed by code.** Agent 1 collects the renovation and contact details and leaves them as *pending*. Code writes the summary the customer sees, using the exact stored values. Only a "yes" from a closed list of accepted answers creates the lead. If the customer refuses, the pending data is deleted. Anything left unconfirmed is deleted after 24 hours.
+2. **Estimate, calculated by code.** The backend calculates the price range (VAT included) from the rates and the floor area. Code also writes the message. No model touches an amount.
+3. **Human review.** If the job includes structural changes, or the amount is above the threshold for its category, the customer gets no figure. A fixed message explains why, and staff are alerted by email and Telegram. They call the customer and record the result in the call screen.
+4. **Advisor and visits.** For all other cases, Agent 2 answers questions using the business rules and offers only slots that are really free. Its instructions are to request a visit only after asking the customer and getting a "yes". The visit is copied to Google Calendar, and staff confirm it by phone.
+5. **Check on the advisor's reply.** A code node, `verificar_visita`, runs after Agent 2. If the agent says a visit was requested or changed, the node checks that the tool really recorded it in that turn. If it did not, the customer gets a fixed, truthful message instead.
+6. **Customer emails.** The system sends the estimate, the visit confirmation and a reminder.
+7. **Technical alerts.** Errors are reported by Telegram and email, without customer data.
+8. **Daily list.** Monday to Friday at 8:00, staff receive the calls for the day: last calls, cases awaiting review, visits to confirm or due the next working day, and 48-hour follow-ups. Each entry links to the customer record. Staff can also change or cancel a confirmed visit from the call screen.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    customer["Customer on the website"]
+    staff["Staff"]
+    tech["Technical contact"]
+
+    subgraph n8n["n8n workflows"]
+        chat["Public chat"]
+        agent1["Agent 1: capture"]
+        steps["Code steps: confirmation, estimate message"]
+        agent2["Agent 2: advisor"]
+        check["verificar_visita: reply check"]
+        screen["Call screen for staff"]
+        flows["Alerts, emails, calendar, daily list"]
+    end
+
+    subgraph backend["Python backend, one process"]
+        rest["FastAPI: REST"]
+        mcp["fastmcp: MCP server"]
+        services["app/services/: business logic"]
+    end
+
+    openai["OpenAI model"]
+    db[("Supabase / PostgreSQL")]
+    gmail["Gmail"]
+    calendar["Google Calendar"]
+    telegram["Telegram"]
+
+    customer <--> chat
+    chat --> agent1
+    chat --> agent2
+    agent1 --> steps
+    agent2 --> check
+    check --> chat
+    steps --> chat
+    agent1 -.-> openai
+    agent2 -.-> openai
+
+    steps -->|"create lead"| rest
+    steps -->|"calculate estimate"| mcp
+    agent2 -->|"rules and free slots"| mcp
+    agent2 -->|"request visit"| rest
+    screen --> rest
+    flows --> rest
+
+    rest --> services
+    mcp --> services
+    services --> db
+
+    steps --> flows
+    agent2 --> flows
+    screen --> flows
+    flows --> gmail
+    flows --> calendar
+    flows --> telegram
+    gmail --> customer
+    gmail --> staff
+    gmail --> tech
+    telegram --> staff
+    telegram --> tech
+    staff <--> screen
+```
+
+The diagram is simplified. The full-size diagrams (in Spanish) are in [`docs/diagramas/`](docs/diagramas/).
+
+`app/services/` is the only layer with business logic. The REST API and the MCP server are thin adapters that call the same functions.
+
+## Design principle
+
+**The agents talk, the code decides.** The agents hold the conversation. Code saves the data, calculates the price, sends a case to human review and works out which slots are free. Rates, thresholds and visit rules are stored in database tables, so changing them does not require editing code, workflows or prompts.
+
+## Tech stack
+
+| Component | Role |
+|---|---|
+| n8n 2.16.1 (Docker) | Orchestration: chat, agents, webhooks, alerts and scheduled tasks (11 workflows) |
+| OpenAI `gpt-5.4-mini` (Responses API) | Language model for both agents |
+| FastAPI + fastmcp (Python 3.12) | Business logic, exposed as a REST API and an MCP server in the same process |
+| Supabase / PostgreSQL | 12 tables with row-level security (RLS), accessed with `psycopg2` |
+| Gmail | Emails to customers, staff and the technical contact |
+| Google Calendar | Technical visits |
+| Telegram | Alerts to staff and the technical contact |
+| ngrok | Public address for the local installation |
+
+## Measured results
+
+All figures come from test conversations, not from real customers.
+
+| Measure | Result |
+|---|---|
+| Test conversations | More than 550 with Agent 1 and about 390 with Agent 2 |
+| Leads saved without customer confirmation | None since code took over the confirmation step |
+| Visit recorded after the question and the customer's "yes" | 130 of 131 cases with the final prompts |
+| Time to estimate after confirmation | About 3 s |
+| Model cost | About $0.0056 per conversation (weighted average over an assumed mix of conversation types) |
+| Backend verification | 65 `check_*.py` scripts, validated with mutants that must fail |
+
+Predictions and results of the final test runs are in [`docs/evidencias/`](docs/evidencias/) (in Spanish).
+
+## Testing
+
+- **Backend check scripts.** The 65 `check_*.py` scripts in [`scripts/`](scripts/) are run against real execution: their own server on a test port, real HTTP or MCP requests and the real database. They create and delete only their own data. Each block is also tested against deliberately broken versions (mutants) that must fail.
+- **Conversation suite.** [`pruebas_conversacionales/`](pruebas_conversacionales/) runs scripted conversations, turn by turn, against a published copy of the chat, with automatic checks and a transcript. Each batch has a prediction and acceptance criteria written before it runs, and zero tolerance for critical failures.
+- **Offline tests of the n8n code.** Local simulators run the code nodes with seeded errors. One example is [`probar2.js`](n8n/codigo/probar2.js), which tests `verificar_visita`.
+- **Security tests.** They cover authentication (401 without a credential or with a false one), RLS on every table and a review that all SQL queries are parameterized.
+
+## Security and privacy
+
+- Three separate secrets protect the n8n webhook, the MCP server and the staff routes. They are compared in constant time.
+- RLS is enabled on all 12 tables, which closes Supabase's public Data API. All SQL queries are parameterized.
+- Agent 2 cannot see amounts and does not have the staff key. Free-text fields reject emails and phone numbers.
+- Code filters the internal note and the text for the technician for health, family and contact details. Each customer message is cut at 2,000 characters.
+- The address of the job appears only in the staff customer record, never in another route, tool or alert.
+- The opening chat message includes an AI notice (Article 50 of the EU AI Act) and the first layer of data protection information (GDPR).
+
+## Getting started
+
+> **There is no seed data script.** The schema alone is not enough to run the system: you must load your own rates, review thresholds and business rules first. The original values were loaded with the migrations in [`scripts/migraciones_ejecutadas/`](scripts/migraciones_ejecutadas/) and with local files that are not published.
+
+1. Clone the repository and install the dependencies (Python 3.12):
+
+   ```bash
+   git clone https://github.com/gabwildeyesdesign-gif/ai-lead-capture-booking.git
+   cd ai-lead-capture-booking
+   pip install -r requirements.txt
+   ```
+
+2. Copy [`.env.example`](.env.example) to `.env` and fill in `DATABASE_URL`, `WEBHOOK_SECRET`, `MCP_SECRET` and `GATE_SECRET`. The three secrets must be different: the server does not start if one is missing or if two match.
+3. Create the schema with [`docs/schema_actual.sql`](docs/schema_actual.sql), then load your rates, thresholds and rules.
+4. Start the backend with `uvicorn app.main:app`. Do not use `--reload`: on Windows it hangs the shutdown.
+5. Import the workflows into n8n in the order given in [`n8n/README.md`](n8n/README.md) and assign the credentials.
+
+## Repository map
+
+The documents, prompts and code comments are in Spanish.
+
+| Content | Location |
 |---|---|
 | Process Design Document (PDD) | [`docs/pdd/PDD_Reformas_Amedida_N0.pdf`](docs/pdd/PDD_Reformas_Amedida_N0.pdf) |
-| Vídeo de demostración | [ENLACE AL VÍDEO] |
-| Exportación de los flujos de n8n | [`n8n/`](n8n/) (11 flujos saneados y guía de importación) |
-| Scripts y código | [`app/`](app/) (backend FastAPI + MCP), [`scripts/`](scripts/) (pruebas del backend), [`pruebas_conversacionales/`](pruebas_conversacionales/) (suite de Python), [`n8n/codigo/`](n8n/codigo/) |
-| Prompts de los agentes | [`prompts/`](prompts/) |
-| Documentación de las APIs | [`docs/api/`](docs/api/) |
-| Diagramas (BPMN AS-IS y TO-BE, arquitectura) | [`docs/diagramas/`](docs/diagramas/) |
-| Evidencias de las pruebas | [`docs/evidencias/`](docs/evidencias/) |
+| n8n workflows, sanitized, with an import guide | [`n8n/`](n8n/) |
+| Backend (FastAPI + MCP) | [`app/`](app/) |
+| Backend check scripts and migrations | [`scripts/`](scripts/) |
+| Conversation test suite | [`pruebas_conversacionales/`](pruebas_conversacionales/) |
+| Agent prompts | [`prompts/`](prompts/) |
+| API docs (OpenAPI, MCP tools, external APIs) | [`docs/api/`](docs/api/) |
+| Diagrams (BPMN as-is and to-be, architecture) | [`docs/diagramas/`](docs/diagramas/) |
+| Test evidence | [`docs/evidencias/`](docs/evidencias/) |
+| Full documentation index | [`docs/README.md`](docs/README.md) |
 
-El índice completo de la documentación está en [`docs/README.md`](docs/README.md).
+## Status and known limitations
 
-## Plataformas combinadas
+**Status:** the first phase, from request to technical visit, was completed on 29 November 2026 and works as a **supervised pilot**: staff confirm every visit by phone. Detailed quotes with follow-up, and supplier invoices, are planned as later phases and are not built.
 
-| Plataforma | Para qué se usa |
-|---|---|
-| n8n | Orquestación: chat, agentes de IA, webhooks, subflujos, avisos y tareas programadas |
-| OpenAI | Modelo de lenguaje de los dos agentes |
-| Python (FastAPI y fastmcp) | Lógica de negocio determinista, con una API REST y un servidor MCP en el mismo proceso |
-| Supabase (PostgreSQL) | Datos del negocio y reglas de negocio |
-| Google (Gmail y Calendar) y Telegram | Emails, agenda de visitas y avisos |
-| Lovable | Web pública de la empresa, con el enlace al chat y la política de privacidad |
-| ngrok | Publicación de la instalación local |
+Known limitations:
 
-## Qué hace, de extremo a extremo
+- The prompt, not the code, requires the customer's "yes" before a visit is requested. The confirmation call from staff is the safeguard.
+- The advisor sometimes calls the visit tool without a date or time. Code stops it from confirming a visit that does not exist, but the technical contact is not alerted.
+- There is no idempotency for n8n retries.
+- The calendar does not account for public holidays, and the system does not identify which staff member is using it.
+- Database access is synchronous. Its concurrency under load through the connection pooler has not been measured.
+- There is no pytest suite and no continuous integration. Verification relies on the `check_*.py` scripts.
+- There is no seed data script, so the system cannot be reproduced from scratch without loading the rates and rules first.
+- It has only been tested on one local installation (Windows, Git Bash and n8n in Docker).
 
-- **Captura con un agente y confirmación por código.** En el chat público (n8n), el Agente 1 recoge los datos de la
-  reforma y del contacto y los deja **pendientes**. El resumen que ve el cliente lo escribe el código con los valores
-  exactos, y solo un «sí» de una lista cerrada crea el lead (`POST /leads`). Una negativa a guardar se atiende con un
-  texto fijo y borra lo pendiente; lo no confirmado se borra a las 24 horas (WF8).
-- **Estimación por código.** La horquilla de precio (con IVA) la calcula el backend con las tarifas y la superficie
-  (`calculate_estimate`, tool MCP), y el texto lo escribe el código (`pintar_estimacion`). Ningún modelo toca un importe.
-- **Gate con revisión humana.** Si la obra tiene cambios estructurales o el importe supera el umbral de su categoría,
-  el cliente no recibe cifra: un texto fijo explica el motivo y lo que suele incluir su reforma, y administración
-  recibe un aviso por email y Telegram (WF2). Después, el cliente recibe una respuesta fija, sin modelo. Administración
-  le llama y registra el resultado en la pantalla de llamadas (`POST /resultados-llamada`).
-- **Asesor y visitas.** Sin Gate, el Agente 2 resuelve dudas con las reglas del negocio y ofrece solo horas libres
-  reales (`consultar_huecos_libres`, con los días siguientes si el pedido no tiene ninguna). Registra la visita solo
-  tras preguntar «¿Te solicito…?» y recibir un «sí» (`POST /visits`, WF6), y la copia a Google Calendar (WF5).
-  Administración la confirma por teléfono.
-- **Control de la respuesta del asesor.** El nodo de código `verificar_visita` comprueba que, si el asesor dice que
-  una visita está solicitada o cambiada, la herramienta la registró de verdad en ese turno; si no, el cliente recibe un
-  texto fijo y veraz.
-- **Avisos.** Emails al cliente (estimación, visita confirmada y recordatorio; WF7) y avisos técnicos de errores por
-  Telegram y email, sin datos del cliente (WF4).
-- **Lista diaria.** De lunes a viernes a las 8:00, WF3 envía a administración las llamadas del día (última llamada,
-  Gates sin resolver, visitas por confirmar o del día siguiente y seguimientos a 48 h), con enlaces a la ficha y a la
-  pantalla de llamadas, desde la que también se cambia o cancela una visita confirmada (`POST /cambios-visita`).
+## About
 
-## Arquitectura y stack
-
-| Pieza | Papel |
-|---|---|
-| **n8n** (2.16.1, Docker) | Orquestación: chat, agentes, webhooks, subflujos, avisos y tareas programadas (11 flujos) |
-| **OpenAI** (`gpt-5.4-mini`, razonamiento bajo, Responses API) | Modelo de los dos agentes |
-| **FastAPI + servidor MCP** (`fastmcp`) | Lógica de negocio determinista: API REST para n8n y tools MCP para los agentes, en el **mismo proceso** |
-| **Supabase / PostgreSQL** | 12 tablas con RLS; acceso síncrono con `psycopg2` (pool de 2 a 10 conexiones) por el Session pooler |
-| **Google Calendar y Gmail** | Calendario de visitas técnicas y emails |
-| **Telegram** | Avisos a administración y al responsable técnico |
-| **ngrok** | Dirección pública de la instalación local (chat, ficha y pantalla de llamadas) |
-
-**Diseño ligero para 8 GB de RAM.** Todo corre en un portátil de 8 GB junto con Docker y n8n. Lo pesado (modelos y
-base de datos) se usa como servicio en la nube; el servidor MCP va dentro del proceso de FastAPI (un solo proceso y
-un solo pool de conexiones), y el acceso a la base de datos es síncrono, una decisión consciente de escala con un
-plan de migración documentado (`docs/TFM_Decisiones_Arquitectura_MCP_y_DB.txt`, sección 7.8).
-
-**Dos puertas, una lógica.** `app/services/` es la única capa con lógica de negocio y no importa ni FastAPI ni
-fastmcp; `app/api/` (REST) y `app/mcp_server/` (MCP) son adaptadores delgados que llaman a las mismas funciones.
-
-- **REST**: `/leads`, `/leads/session/{lead_token}`, `/calculate-estimate`, `/visits`, `/gate-avisos/{id}`,
-  `/llamadas-del-dia`, `/create-followup-task`, `/oportunidades/{id}/ficha`, `/resultados-llamada`,
-  `/huecos-libres`, `/cambios-visita`, `/health` y `/health/db`.
-- **Tools MCP**: `calculate_estimate`, `get_business_rules` y `consultar_huecos_libres`.
-
-**Las reglas de negocio son datos.** Tarifas, margen, IVA, umbrales del Gate, plazos y reglas de las visitas están en
-tablas de Supabase y se leen en cada consulta: cambiarlas no exige tocar el código, los flujos ni los prompts.
-
-Documentación de la API REST en `docs/api/openapi.json` y de las tools MCP en `docs/api/mcp_tools.md`.
-
-## Estructura de carpetas
-
-```
-app/                      backend: main.py, config.py, api/, mcp_server/, services/, db/, schemas/
-scripts/                  verificación (check_*.py), migraciones, volcado del esquema y saneado de los flujos
-docs/                     decisiones, contrato de los endpoints, esquema (schema_actual.sql), evidencias/ y diagramas/
-n8n/                      flujos exportados y saneados (con su README de importación), codigo/ (nodo verificar_visita
-                          y sus pruebas) e historico/
-prompts/                  system prompts de los dos agentes
-pruebas_conversacionales/ casos guionizados, generadores de casos y ejecutor de la suite conversacional
-```
-
-## Puesta en marcha
-
-1. `pip install -r requirements.txt` (Python 3.12).
-2. Copiar `.env.example` a `.env` y rellenar `DATABASE_URL`, `WEBHOOK_SECRET`, `MCP_SECRET` y `GATE_SECRET` (tres
-   secretos distintos: el servidor no arranca si falta alguno o si dos coinciden).
-3. Crear el esquema con `docs/schema_actual.sql`. El repositorio no incluye un script de datos iniciales: las
-   tarifas, los umbrales del Gate y las reglas de negocio se cargaron en Supabase con las migraciones de
-   `scripts/migraciones_ejecutadas/` y con archivos locales que no se publican.
-4. `uvicorn app.main:app` (sin `--reload`: en Windows cuelga el apagado).
-5. Importar los flujos en n8n en el orden de `n8n/README.md` y asignar las credenciales.
-
-## Cómo se prueba
-
-- **Suite `check_*.py`** (65 scripts en `scripts/`): pruebas con ejecución real (uvicorn propio en un puerto de
-  pruebas y peticiones HTTP o MCP reales contra la base de datos), que solo crean y borran sus propios datos. Cada
-  bloque se valida también **en negativo**, con versiones rotas a propósito (mutantes) que tienen que fallar.
-- **Suite conversacional** (`pruebas_conversacionales/`): conversaciones guionizadas contra una copia publicada del
-  chat, turno a turno, con comprobaciones automáticas y una transcripción. Cada batería tiene una predicción y un
-  criterio de aceptación escritos antes de ejecutarla, y tolerancia cero a los fallos críticos.
-- **Pruebas sin red del código de n8n**: simuladores locales de los nodos de código con errores sembrados (por
-  ejemplo, `probar2.js` para `verificar_visita`).
-- **Pruebas de seguridad**: autenticación (`/leads` y `/mcp/` responden 401 sin credencial o con una falsa), RLS en
-  todas las tablas y revisión de que todas las consultas SQL son parametrizadas (`scripts/seg01_seg04_fase2.sh`).
-
-**Resultados principales** (detalle en la memoria del TFM):
-- Más de 550 conversaciones de prueba del Agente 1 y unas 390 del Agente 2.
-- Ningún lead guardado sin la confirmación del cliente desde que la confirma el código.
-- Visita registrada tras la pregunta y el «sí» en 130 de 131 casos con los prompts finales.
-- Estimación en unos 3 s tras la confirmación; coste medido del modelo, unos 0,0056 $ por conversación.
-
-## Seguridad y privacidad
-
-- Tres secretos separados (webhook de n8n, servidor MCP y administración), comparados en tiempo constante.
-- RLS activado en las 12 tablas (cierra la Data API pública de Supabase) y consultas SQL siempre parametrizadas.
-- El Agente 2 no ve importes ni tiene la llave de administración; los textos libres rechazan emails y teléfonos.
-- La nota interna y el texto para el técnico se filtran por código (salud, familia y contacto); cada mensaje del
-  cliente se corta a 2.000 caracteres.
-- La dirección de la obra solo aparece en la ficha de administración, nunca en otra ruta, tool ni aviso.
-- Aviso de IA y primera capa de información de protección de datos en el mensaje inicial del chat (RGPD y art. 50 del
-  Reglamento de IA).
-
-## Estado y limitaciones
-
-**Estado:** fase N0 (de la solicitud a la visita técnica) terminada el 29/11/2026 y funcionando como **piloto
-supervisado**: toda visita la confirma administración por teléfono. N1 (presupuesto detallado y su seguimiento) y
-N2 (facturas de proveedores, condicionada a su business case) quedan como siguientes fases.
-
-Limitaciones principales (detalle en la memoria y en `docs/Adenda_Decisiones_N0_Endpoints_y_Excepciones.txt`):
-
-- La confirmación de la visita la exige el prompt, no el código; la contiene la llamada de administración.
-- El asesor a veces llama a la herramienta de visitas sin fecha ni hora; el código impide que confirme una visita
-  inexistente, pero el técnico no recibe aviso.
-- Sin idempotencia frente a los reintentos de n8n (limitación asumida en N0).
-- La agenda no tiene en cuenta los festivos, y el operador de administración no queda identificado.
-- Acceso síncrono a la base de datos; su concurrencia bajo carga a través del pooler no está medida.
-- No hay suite de pytest ni integración continua: la verificación son los scripts `check_*.py`.
-- No hay un script de datos iniciales: el sistema no se puede reproducir desde cero sin cargar antes las tarifas y las reglas.
-- Probado solo en una instalación local (Windows, Git Bash y n8n en Docker).
-
-## Licencia y autoría
-
-Autora: Gabriela Gomez Martin · Trabajo Fin de Máster, EBIS, noviembre de 2026.
-Código publicado con licencia **MIT** (ver `LICENSE`). La empresa, los datos y los casos de prueba son ficticios.
+Built by Gabriela Gomez Martin as the capstone project of the Master's in AI Agents and Process Hyperautomation (EBIS, 2026). Released under the [MIT License](LICENSE).
